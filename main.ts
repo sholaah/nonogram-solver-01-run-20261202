@@ -275,9 +275,11 @@ export function branchCell(puz, g) {
 // burns the budget.
 export function search(puz, w, maxWork, probeAllowance = PROBE_ALLOWANCE) {
   const cells = puz.w * puz.h;
-  const dfs = (g) => {
+  const dfs = (g, changed) => {
     if (w.n > maxWork) return null;
-    let st = propagate(puz, g, w, maxWork);
+    const dr = changed < 0 ? null : [(changed / puz.w) | 0];
+    const dc = changed < 0 ? null : [changed % puz.w];
+    let st = propagate(puz, g, w, maxWork, dr, dc);
     if (st === 'bad' || w.n > maxWork) return null;
     if (st === 'solved') return g;
     st = probe(puz, g, w, maxWork, probeAllowance);
@@ -288,13 +290,13 @@ export function search(puz, w, maxWork, probeAllowance = PROBE_ALLOWANCE) {
     for (const v of [1, 2]) {
       const g2 = g.slice();
       g2[cell] = v;
-      const s = dfs(g2);
+      const s = dfs(g2, cell);
       if (s) return s;
       if (w.n > maxWork) return null;
     }
     return null;
   };
-  return dfs(new Int8Array(cells));
+  return dfs(new Int8Array(cells), -1);
 }
 
 // Solve one puzzle; `stats` (optional {n}) receives the line solves spent.
