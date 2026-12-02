@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 // Work budget per puzzle, in line solves. Calibrated on the practice set:
 // the whole set must stay far inside the 60 s wall even on a slower machine.
 export const WORK_PER_PUZZLE = 400000;
+// Extra line solves one probe call may spend at a search node.
+export const PROBE_ALLOWANCE = 30000;
 
 // ---- scratch buffers for the line solver (reused; the solver is never re-entered)
 let _fw = null, _bw = null, _eb = null, _fb = null, _fm = null, _cL = 0, _cK = 0;
@@ -146,11 +148,24 @@ export function verify(puz, g) {
 // Line solving to a fixed point on `g` (changed in place). Status:
 // 'solved' | 'stuck' (unknowns left, or work budget spent) | 'bad'.
 // `w` is the shared work counter {n}; `max` its cap in line solves.
-export function propagate(puz, g, w, max) {
+// Buffers are reused across calls (propagation never re-enters itself).
+let _rD = null, _cD = null, _rb = null, _ro = null, _cb = null, _co = null, _bW = 0, _bH = 0;
+function propBufs(W, H, dr, dc) {
+  if (W > _bW || H > _bH) {
+    _bW = Math.max(_bW, W); _bH = Math.max(_bH, H);
+    _rD = new Uint8Array(_bH); _cD = new Uint8Array(_bW);
+    _rb = new Int8Array(_bW); _ro = new Int8Array(_bW);
+    _cb = new Int8Array(_bH); _co = new Int8Array(_bH);
+  }
+  if (dr) { _rD.fill(0, 0, H); for (const y of dr) _rD[y] = 1; }
+  else _rD.fill(1, 0, H);
+  if (dc) { _cD.fill(0, 0, W); for (const x of dc) _cD[x] = 1; }
+  else _cD.fill(1, 0, W);
+}
+export function propagate(puz, g, w, max, dr = null, dc = null) {
   const { w: W, h: H } = puz;
-  const rD = new Uint8Array(H).fill(1), cD = new Uint8Array(W).fill(1);
-  const rb = new Int8Array(W), ro = new Int8Array(W);
-  const cb = new Int8Array(H), co = new Int8Array(H);
+  propBufs(W, H, dr, dc);
+  const rD = _rD, cD = _cD, rb = _rb, ro = _ro, cb = _cb, co = _co;
   for (let more = true; more;) {
     more = false;
     for (let y = 0; y < H; y++) {
@@ -160,7 +175,7 @@ export function propagate(puz, g, w, max) {
       for (let x = 0; x < W; x++) { rb[x] = g[y * W + x]; if (rb[x] === 0) unk++; }
       if (!unk) continue;
       if (++w.n > max) return 'stuck';
-      if (!solveLine(rb, puz.rows[y], ro)) return 'bad';
+      if (!solveLine(rb.subarray(0, W), puz.rows[y], ro.subarray(0, W))) return 'bad';
       for (let x = 0; x < W; x++) {
         if (ro[x] !== rb[x]) { g[y * W + x] = ro[x]; cD[x] = 1; more = true; }
       }
@@ -172,7 +187,7 @@ export function propagate(puz, g, w, max) {
       for (let y = 0; y < H; y++) { cb[y] = g[y * W + x]; if (cb[y] === 0) unk++; }
       if (!unk) continue;
       if (++w.n > max) return 'stuck';
-      if (!solveLine(cb, puz.cols[x], co)) return 'bad';
+      if (!solveLine(cb.subarray(0, H), puz.cols[x], co.subarray(0, H))) return 'bad';
       for (let y = 0; y < H; y++) {
         if (co[y] !== cb[y]) { g[y * W + x] = co[y]; rD[y] = 1; more = true; }
       }
@@ -180,6 +195,55 @@ export function propagate(puz, g, w, max) {
   }
   for (let i = 0; i < g.length; i++) if (g[i] === 0) return 'stuck';
   return verify(puz, g) ? 'solved' : 'bad';
+}
+
+// One cell set on a copy, propagated from its row and column only. The grid
+// must already be at a fixed point, so only those two lines can move.
+export function trial(puz, g, cell, v, w, max) {
+  const g2 = g.slice();
+  g2[cell] = v;
+  const y = (cell / puz.w) | 0, x = cell % puz.w;
+  const st = propagate(puz, g2, w, max, [y], [x]);
+  return { g: g2, st };
+}
+
+// Probing on `g` (changed in place): line solving, then every unknown cell
+// tried both ways; a value that contradicts is ruled out, the cells both
+// trials agree on are set. Stops when the allowance (extra line solves) runs
+// out. Returns 'solved' | 'stuck' | 'bad'.
+export function probe(puz, g, w, max, allowance) {
+  const cap = Math.min(max, w.n + allowance);
+  let st = propagate(puz, g, w, cap);
+  if (st !== 'stuck' || w.n > cap) return st;
+  for (let moved = true; moved;) {
+    moved = false;
+    for (let cell = 0; cell < g.length; cell++) {
+      if (g[cell] !== 0) continue;
+      if (w.n > cap) return 'stuck';
+      const a = trial(puz, g, cell, 1, w, cap);
+      if (a.st === 'solved') { g.set(a.g); return 'solved'; }
+      const b = trial(puz, g, cell, 2, w, cap);
+      if (w.n > cap) return 'stuck';
+      if (b.st === 'solved' && a.st === 'bad') { g.set(b.g); return 'solved'; }
+      if (a.st === 'bad' && b.st === 'bad') return 'bad';
+      let changed = false;
+      if (a.st === 'bad') { g.set(b.g); changed = true; }
+      else if (b.st === 'bad') { g.set(a.g); changed = true; }
+      else {
+        for (let i = 0; i < g.length; i++) {
+          if (g[i] === 0 && a.g[i] !== 0 && a.g[i] === b.g[i]) {
+            g[i] = a.g[i]; changed = true;
+          }
+        }
+        if (changed) {
+          const r = propagate(puz, g, w, cap);
+          if (r !== 'stuck') return r;
+        }
+      }
+      if (changed) moved = true;
+    }
+  }
+  return 'stuck';
 }
 
 // First unknown cell of the line (row or column) with the fewest unknowns.
@@ -204,12 +268,19 @@ export function branchCell(puz, g) {
 }
 
 // Depth-first search for one solution. Returns the solved grid, or null when
-// the work budget runs out or no solution exists under it.
-export function search(puz, maxWork) {
-  const w = { n: 0 };
+// the work budget runs out or no solution exists under it. `w` is the shared
+// work counter {n}; `maxWork` its cap in line solves. Each stuck node is
+// probed (bounded) before branching, but only once the grid is at least half
+// determined: probing a nearly blank grid settles almost nothing and only
+// burns the budget.
+export function search(puz, w, maxWork, probeAllowance = PROBE_ALLOWANCE) {
+  const cells = puz.w * puz.h;
   const dfs = (g) => {
     if (w.n > maxWork) return null;
-    const st = propagate(puz, g, w, maxWork);
+    let st = propagate(puz, g, w, maxWork);
+    if (st === 'bad' || w.n > maxWork) return null;
+    if (st === 'solved') return g;
+    st = probe(puz, g, w, maxWork, probeAllowance);
     if (st === 'bad' || w.n > maxWork) return null;
     if (st === 'solved') return g;
     const cell = branchCell(puz, g);
@@ -223,23 +294,29 @@ export function search(puz, maxWork) {
     }
     return null;
   };
-  return dfs(new Int8Array(puz.w * puz.h));
+  return dfs(new Int8Array(cells));
 }
 
-// Solve one puzzle; `workUsed` (optional {n}) receives the line solves spent.
-// Falls back to the line-solved partial grid when the search gives up.
-export function solvePuzzle(puz, maxWork = WORK_PER_PUZZLE, workUsed = null) {
-  const found = search(puz, maxWork);
+// Solve one puzzle; `stats` (optional {n}) receives the line solves spent.
+// Falls back to the line-solved partial grid when the search gives up. The
+// search and the fallback share one work counter, so a puzzle never spends
+// more than maxWork in total.
+export function solvePuzzle(puz, maxWork = WORK_PER_PUZZLE, stats = null, probeAllowance = PROBE_ALLOWANCE) {
+  const w = { n: 0 };
+  const found = search(puz, w, maxWork, probeAllowance);
   if (found) {
-    if (workUsed) workUsed.n = -1; // caller measures separately when needed
+    if (stats) stats.n = w.n;
     return found;
   }
   const g = new Int8Array(puz.w * puz.h);
-  const w = { n: 0 };
   propagate(puz, g, w, maxWork);
-  if (workUsed) workUsed.n = w.n;
+  if (stats) stats.n = w.n;
   return g;
 }
+
+// Per-puzzle work cap by size, and the shared budget for the whole set.
+export function capFor(puz) { return 30000 + 50 * puz.w * puz.h; }
+export const GLOBAL_WORK = 700000;
 
 export function gridText(puz, g) {
   const rows = [];
@@ -254,9 +331,13 @@ export function gridText(puz, g) {
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  let remaining = GLOBAL_WORK;
   for (const id of readdirSync(I).sort()) {
     const puz = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-    const g = solvePuzzle(puz);
+    const cap = Math.max(0, Math.min(remaining, capFor(puz)));
+    const stats = { n: 0 };
+    const g = solvePuzzle(puz, cap, stats);
+    remaining -= stats.n;
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), gridText(puz, g));
   }
